@@ -1,4 +1,6 @@
+mod common;
 mod runit;
+mod systemd;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -53,6 +55,29 @@ enum Command {
         #[arg(long)]
         clean: bool,
     },
+
+    /// Convert systemd `*.service` unit files (e.g.
+    /// `/etc/systemd/system/multi-user.target.wants`) into apollo units.
+    Systemd {
+        /// Directory containing `*.service` files — the directory of
+        /// units actually enabled for a target, not the master
+        /// `/usr/lib/systemd/system` every package ships to. Entries may
+        /// be symlinks (the common case for a `*.wants` directory); those
+        /// are followed, nothing is copied.
+        src: PathBuf,
+
+        /// Directory to write the generated `*.toml` unit files into.
+        dest: PathBuf,
+
+        /// Overwrite a unit file that already exists at the destination.
+        #[arg(long)]
+        force: bool,
+
+        /// Remove every existing `*.toml` file in `dest` before
+        /// converting — see the same flag under `runit` above for why.
+        #[arg(long)]
+        clean: bool,
+    },
 }
 
 fn main() -> Result<()> {
@@ -68,11 +93,20 @@ fn main() -> Result<()> {
             let summary = runit::convert(&src, &dest, force, include_down, clean)?;
             report(&summary);
         }
+        Command::Systemd {
+            src,
+            dest,
+            force,
+            clean,
+        } => {
+            let summary = systemd::convert(&src, &dest, force, clean)?;
+            report(&summary);
+        }
     }
     Ok(())
 }
 
-fn report(summary: &runit::Summary) {
+fn report(summary: &common::Summary) {
     for path in &summary.cleaned {
         println!("removed (--clean): {path}");
     }

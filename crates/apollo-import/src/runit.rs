@@ -9,23 +9,11 @@
 //! same script directly, the same way `runsv` does — nothing about that
 //! internal logic needs to be understood or reimplemented here.
 
+use crate::common::{clean_dest, toml_string, Summary};
 use anyhow::{Context, Result};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-
-pub struct Summary {
-    /// Names of services successfully converted.
-    pub imported: Vec<String>,
-    /// (name, reason) for services that couldn't be converted at all.
-    pub skipped: Vec<(String, String)>,
-    /// (name, note) for services converted but with something runit-side
-    /// that has no apollo equivalent yet — worth the user's attention.
-    pub notes: Vec<(String, String)>,
-    /// Paths of pre-existing `*.toml` files removed from `dest` up front
-    /// because `clean` was set.
-    pub cleaned: Vec<String>,
-}
 
 /// Converts every service directory directly under `src` into a `*.toml`
 /// unit file under `dest` (created if missing). `src` should be the
@@ -53,27 +41,10 @@ pub fn convert(
     fs::create_dir_all(dest)
         .with_context(|| format!("creating destination directory {}", dest.display()))?;
 
-    let mut summary = Summary {
-        imported: Vec::new(),
-        skipped: Vec::new(),
-        notes: Vec::new(),
-        cleaned: Vec::new(),
-    };
+    let mut summary = Summary::new();
 
     if clean {
-        let mut existing: Vec<_> = fs::read_dir(dest)
-            .with_context(|| format!("reading destination directory {}", dest.display()))?
-            .collect::<std::io::Result<_>>()
-            .with_context(|| format!("reading entries of {}", dest.display()))?;
-        existing.sort_by_key(|e| e.file_name());
-        for entry in existing {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) == Some("toml") {
-                fs::remove_file(&path)
-                    .with_context(|| format!("removing {}", path.display()))?;
-                summary.cleaned.push(path.display().to_string());
-            }
-        }
+        clean_dest(dest, &mut summary)?;
     }
 
     let mut entries: Vec<_> = fs::read_dir(src)
@@ -351,20 +322,4 @@ fn convert_one(
     fs::write(&dest_file, toml).with_context(|| format!("writing {}", dest_file.display()))?;
 
     Ok(None)
-}
-
-/// Minimal TOML basic-string escaping — good enough for filesystem paths
-/// and service names, not a general-purpose TOML writer.
-fn toml_string(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            _ => out.push(c),
-        }
-    }
-    out.push('"');
-    out
 }

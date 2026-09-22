@@ -271,6 +271,63 @@ file, rather than being silently dropped:
 A service with no `run` file, or one that isn't executable, is skipped
 with a reason printed rather than guessed at.
 
+### Importing services from systemd
+
+`apollo-import systemd <src> <dest>` converts a directory of systemd
+`*.service` files into apollo `*.toml` units under `<dest>`. Point `<src>`
+at the directory of units actually *enabled* for a target — e.g.
+`/etc/systemd/system/multi-user.target.wants` — not the master
+`/usr/lib/systemd/system`, which holds every unit the installed packages
+ship whether enabled here or not (same reasoning as `<src>` for the runit
+importer, above). Entries there are typically symlinks back into
+`/usr/lib/systemd/system`; those are followed, nothing is copied.
+`--force`/`--clean` behave exactly as they do for `runit`.
+
+Unlike a runit service, there's no single executable to exec directly — a
+`.service` file is an INI-style unit (`[Unit]`, `[Service]`, `[Install]`
+sections) whose command lives in `ExecStart=`, already split into a
+program and arguments by systemd's own (shell-like, but not a real shell)
+word-splitting. This tool parses just enough of that format to cover the
+common case:
+
+- `ExecStart=` → `exec` (leading `-`/`@`/`:`/`+`/`!` prefix characters are
+  stripped first, matching systemd's own handling — see
+  `systemd.service(5)`). Only one `ExecStart=` is supported; extra ones
+  (legal for `Type=oneshot`, which chains them) are dropped with a note.
+- `Environment=` → `env`; `WorkingDirectory=` → `working-dir`.
+- `Restart=always` → `"always"`; `on-failure`/`on-abnormal`/
+  `on-watchdog`/`on-abort` → `"on-failure"`; anything else (including
+  unset, i.e. systemd's own default) → `"no"`.
+- `After=`/`Requires=`/`BindsTo=` → `after` (with the `.service` suffix
+  stripped, so it matches the generated unit's own `name`; a dependency on
+  a `.target`/`.socket`/etc. that apollo doesn't model, e.g.
+  `network.target`, is passed through and — same as any unmatched `after`
+  name — silently treated as already satisfied by `config.rs`).
+
+A handful of things systemd supports have no apollo equivalent (yet) and
+just get a warning printed plus a `# NOTE:` comment in the generated file,
+same as the runit importer's own unsupported cases:
+
+- `User=`/`Group=` — apollo doesn't drop privileges itself; the imported
+  unit runs as whatever apollod runs as (root, on a real boot) unless its
+  own command drops privileges (e.g. wrap it in `setpriv`/`su` by hand).
+- `Type=` other than `simple`/`exec` — no readiness/notify protocol
+  (`Type=notify`/`dbus`), no double-fork detection (`Type=forking`), no
+  one-shot concept (`Type=oneshot`): every imported unit is supervised
+  like `Type=simple` regardless.
+- `EnvironmentFile=`, `WorkingDirectory=~`, drop-in directories
+  (`*.d/*.conf`), line continuations, `%`-specifiers (`%i`, `%n`, ...),
+  and templated units (`foo@.service`) — none of these are read; if
+  present, the unit is still imported (unless nothing usable is left in
+  `ExecStart=`), just without whatever that piece would have added.
+- Non-`.service` units (`.socket`, `.timer`, `.target`, `.mount`, ...)
+  aren't imported at all yet.
+
+This is newer and narrower than the runit importer above and hasn't been
+exercised against a real systemd-managed machine yet (built and reviewed
+only) — expect to hand-fix a generated unit's `exec`/`env` for anything
+more elaborate than a plain `ExecStart=/path/to/binary --flags` line.
+
 ### Getty
 
 `examples/getty/` has two units meant to actually be deployed (copy them
