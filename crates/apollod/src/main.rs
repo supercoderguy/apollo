@@ -1,3 +1,4 @@
+mod check;
 mod config;
 mod ipc;
 mod mounts;
@@ -37,9 +38,20 @@ struct Args {
     /// console (see supervisor.rs::spawn_unit).
     #[arg(long, default_value = "/var/log/apollo")]
     log_dir: PathBuf,
+
+    /// Check the unit files without starting anything, then exit: 0 if
+    /// they're fine, 1 if apollod couldn't boot with them, 2 if it could
+    /// but some units would fail to start.
+    #[arg(long)]
+    check: bool,
 }
 
 fn main() {
+    let args = Args::parse();
+    if args.check {
+        std::process::exit(check::run(&args.config_dir));
+    }
+
     // Must happen before any other thread is spawned (including, inside
     // boot(), before any unit process is started): signal masks are
     // inherited by new threads at creation time, and this closes the
@@ -54,7 +66,7 @@ fn main() {
     // exit — for a panic anywhere during boot() any more than for a
     // normal setup error — without going through the deliberate,
     // controlled fallback in `fatal` below.
-    match panic::catch_unwind(boot) {
+    match panic::catch_unwind(|| boot(args)) {
         Ok(Ok(())) => {}
         Ok(Err(e)) => fatal(e),
         Err(_) => fatal(anyhow::anyhow!(
@@ -68,8 +80,7 @@ fn main() {
 /// `Supervisor::shutdown`'s `std::process::exit`, which terminates
 /// directly rather than unwinding back through this function, so under
 /// normal operation this call simply never returns.
-fn boot() -> anyhow::Result<()> {
-    let args = Args::parse();
+fn boot(args: Args) -> anyhow::Result<()> {
     let socket_path = args
         .socket
         .unwrap_or_else(|| PathBuf::from(apollo_proto::DEFAULT_SOCKET_PATH));

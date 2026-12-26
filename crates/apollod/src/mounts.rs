@@ -106,6 +106,9 @@ pub fn run() {
     set_hostname();
 }
 
+/// Where commands are looked up on a real boot.
+pub const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
 /// PID 1 as exec'd by the kernel typically has no environment at all — no
 /// `PATH` in particular. Without one, `run_command` below (and `umount`
 /// in `supervisor.rs`'s shutdown sequence) would fail to find `mount`,
@@ -118,13 +121,12 @@ fn ensure_default_path() {
     if std::env::var_os("PATH").is_some() {
         return;
     }
-    let default = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
     // Safety: single-threaded at this point in startup — run() is called
     // from main() before any other thread exists.
     unsafe {
-        std::env::set_var("PATH", default);
+        std::env::set_var("PATH", DEFAULT_PATH);
     }
-    eprintln!("apollod: no PATH in the environment, defaulting to {default}");
+    eprintln!("apollod: no PATH in the environment, defaulting to {DEFAULT_PATH}");
 }
 
 /// The kernel mounts the real root filesystem according to the `ro`/`rw`

@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, DirEntry, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Restart {
@@ -374,6 +374,26 @@ pub fn executable(path: &Path) -> Result<String, String> {
         Err(e) => return Err(format!("reading '{shown}': {e}")),
     }
     absolute(path)
+}
+
+/// Resolves a directory that generated units will point into, refusing one
+/// that won't exist at the next boot.
+///
+/// Void's `/var/service`, for one, leads through a symlink in `/run`. That
+/// is a tmpfs only runit's own boot scripts fill in, so under apollo a unit
+/// using that path finds nothing there.
+pub fn persistent_dir(src: &Path) -> Result<PathBuf> {
+    let real =
+        fs::canonicalize(src).with_context(|| format!("reading directory {}", src.display()))?;
+    if real.starts_with("/run") || real.starts_with("/dev") {
+        bail!(
+            "{} is in {}, which is emptied at every boot; use the directory its contents \
+             are copied from",
+            src.display(),
+            real.display()
+        );
+    }
+    Ok(real)
 }
 
 pub fn absolute(path: &Path) -> Result<String, String> {

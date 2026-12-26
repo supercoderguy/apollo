@@ -9,7 +9,7 @@
 //! same script directly, the same way `runsv` does — nothing about that
 //! internal logic needs to be understood or reimplemented here.
 
-use crate::common::{absolute, executable, sorted_entries, Import, Restart, Unit};
+use crate::common::{absolute, executable, persistent_dir, sorted_entries, Import, Restart, Unit};
 use anyhow::Result;
 use std::path::Path;
 
@@ -21,7 +21,7 @@ use std::path::Path;
 /// converted — see [`convert_one`] for why — unless `include_down` is set.
 pub fn convert(src: &Path, include_down: bool) -> Result<Import> {
     let mut import = Import::default();
-    let entries = sorted_entries(src)?;
+    let entries = sorted_entries(&persistent_dir(src)?)?;
 
     // Computed up front, by name only (not whether each one actually gets
     // imported — a `down` file or a missing `run` script could still drop
@@ -219,6 +219,19 @@ fn convert_one(
 mod tests {
     use super::*;
     use crate::common::testing::*;
+
+    /// Void's layout: /var/service -> /run/... -> /etc/runit/runsvdir/...
+    #[test]
+    fn units_do_not_depend_on_the_enabled_symlink() {
+        let t = TempDir::new();
+        t.file("etc/default/sshd/run", "#!/bin/sh\n");
+        let link = t.path().join("service");
+        std::os::unix::fs::symlink(t.path().join("etc/default"), &link).unwrap();
+        let i = convert(&link, false).unwrap();
+        std::fs::remove_file(&link).unwrap();
+        assert!(Path::new(&unit(&i, "sshd").exec[0]).exists());
+        assert!(convert(Path::new("/dev"), false).is_err());
+    }
 
     #[test]
     fn converts_services_and_adds_coldplug() {

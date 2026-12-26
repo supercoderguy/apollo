@@ -184,6 +184,11 @@ which this tool handles fine either way — a directory check follows
 symlinks, and the generated `exec`/`working-dir` still resolve to the
 real files.
 
+`/var/service` itself leads through `/run`, which is empty at boot until
+runit's own scripts fill it in. `<src>` is therefore resolved to the real
+directory first. **Units imported before this was fixed point at
+`/var/service/...` and can't start under apollo: re-import them.**
+
 Each generated unit execs the original `run` script directly (no `sh -c`
 wrapper) — the same way `runsv` itself invokes it, relying on the
 script's own shebang line — with `working-dir` set to the service's own
@@ -704,36 +709,39 @@ Steps, for the Fedora VM:
 
 ### Installing for real
 
-Once the GRUB-edit testing above has been done and apollo boots the
-machine cleanly, `install.sh` (repo root) does the *permanent* version
-of the same thing: builds `apollod`/`apolloctl`/`apollo-import`, copies
-them to `/apollo`, symlinks `/sbin/init` → `/apollo/apollod`, imports the
-machine's current services, and reboots into it. Unlike the GRUB edit,
-this is not one-shot — every future boot goes through apollo until
-something changes `/sbin/init` back.
+`install.sh` (repo root) builds apollo, imports this machine's services and
+installs both. Run it on the machine it's for, with `sudo`:
 
-Run it as root, on the machine it's installing onto (same "build on the
-VM itself" reasoning as step 1 above — a binary built elsewhere isn't
-guaranteed to run here). It only knows how to import from runit right
-now (for anything else, run `apollo-import` yourself and check the result
-first), and refuses to run against anything else by checking PID 1 directly rather than guessing
-from installed packages.
+```
+sudo ./install.sh --dry-run    # show what it would do
+sudo ./install.sh --try        # install, but leave /sbin/init alone
+sudo ./install.sh              # make apollo the init for every boot
+sudo ./install.sh --uninstall  # put the previous init back
+```
 
-Before touching `/sbin/init` it backs up whatever's there now —
-recording the original symlink target, or copying the file if it isn't
-a symlink — to `/apollo/rollback/`, along with a small `rollback.sh` to
-put it back by hand (from a live USB with the real root mounted, or from
-a rescue shell) if a later boot doesn't come up. That covers undoing the
-`/sbin/init` swap itself; it's not a substitute for having already
-proven the boot works via the GRUB edit first, since `install.sh` has no
-way to know in advance whether *this* machine's specific services will
-come up cleanly under apollo.
+Start with `--try`: it installs apollo to `/apollo` and the units to
+`/etc/apollo/services`, then explains how to boot it once from GRUB. Only
+run it without `--try` once that works.
 
-Flags: `-y`/`--yes` skips the confirmation prompts (before touching
-`/sbin/init`, and before the final reboot), `--skip-build` uses whatever
-is already in `target/release` instead of running `cargo build
---release`, and `--no-reboot` stops after importing services instead of
-rebooting.
+- **Nothing changes until you confirm.** Units are imported and checked in
+  a temporary directory first. It refuses to go on if apollod couldn't boot
+  with them, or if there'd be no working login prompt.
+- **Running it again updates apollo** and keeps your units. `--reimport`
+  replaces them, after backing them up to `/apollo/rollback/`.
+- **It detects the running init** (runit, systemd, OpenRC, SysV init, dinit
+  or s6). `--from` and `--source` override that; s6 always needs
+  `--source`. It adds a getty and udev unit if the import has none. Only
+  switching over from runit has been tried on a real machine.
+- **If a boot goes wrong**, boot a live USB, mount the system and run
+  `<mountpoint>/apollo/rollback/rollback.sh <mountpoint>`.
+
+`--help` lists the remaining options.
+
+To check units at any other time, without starting anything:
+
+```
+sudo /apollo/apollod --check
+```
 
 ## Tested On
 | Distro     | Tester             | Status            |

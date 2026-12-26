@@ -4,7 +4,7 @@
 //! `type` file: `longrun` (that same `run`), `oneshot` (an execline command
 //! line in `up`) or `bundle` (a named group of other services).
 
-use crate::common::{absolute, closure, executable, sorted_entries, Import, Restart, Unit};
+use crate::common::{absolute, closure, executable, persistent_dir, sorted_entries, Import, Restart, Unit};
 use anyhow::{bail, Result};
 use std::collections::BTreeMap;
 use std::fs;
@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 pub fn convert(src: &Path, only: &[String], include_down: bool) -> Result<Import> {
     let mut import = Import::default();
     let mut dirs: BTreeMap<String, PathBuf> = BTreeMap::new();
-    for entry in sorted_entries(src)? {
+    for entry in sorted_entries(&persistent_dir(src)?)? {
         let path = entry.path();
         match entry.file_name().into_string() {
             Ok(n) if n.starts_with('.') => {} // s6-svscan's own state

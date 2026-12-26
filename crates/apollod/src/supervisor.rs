@@ -498,7 +498,7 @@ fn open_unit_log(name: &str, log_dir: &Path) -> std::io::Result<(File, File)> {
 }
 
 /// Who a unit runs as, looked up before forking.
-struct Identity {
+pub struct Identity {
     uid: Option<Uid>,
     gid: Gid,
     groups: Vec<Gid>,
@@ -509,7 +509,7 @@ struct Identity {
 impl Identity {
     /// `None` if the unit sets neither `user` nor `group`. An unknown one
     /// is an error, so the unit fails instead of running as root.
-    fn resolve(cfg: &UnitConfig) -> anyhow::Result<Option<Self>> {
+    pub fn resolve(cfg: &UnitConfig) -> anyhow::Result<Option<Self>> {
         let gid = match &cfg.group {
             Some(g) => Some(match g.parse() {
                 Ok(n) => Gid::from_raw(n),
