@@ -3,6 +3,7 @@
 use anyhow::{bail, Context};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, Default, Deserialize)]
@@ -22,6 +23,7 @@ pub enum RestartPolicy {
 /// restart = "on-failure"
 /// after = ["network.target"]
 /// working-dir = "/etc/sv/sshd"
+/// user = "nobody"
 /// ```
 #[derive(Debug, Clone, Deserialize)]
 pub struct UnitConfig {
@@ -42,6 +44,20 @@ pub struct UnitConfig {
     /// explicitly to match.
     #[serde(default, rename = "working-dir")]
     pub working_dir: Option<PathBuf>,
+    /// User to run as, by name or number. Unset means apollod's own, i.e.
+    /// root on a real boot. If it doesn't exist the unit fails to start;
+    /// it never falls back to root.
+    #[serde(default)]
+    pub user: Option<String>,
+    /// Group to run as, by name or number. Defaults to `user`'s own.
+    #[serde(default)]
+    pub group: Option<String>,
+}
+
+/// A unit's name becomes its log file's name, so it must not be able to
+/// point outside the log directory, or garble the console.
+fn valid_name(name: &str) -> bool {
+    !name.is_empty() && !name.contains('/') && !name.chars().any(char::is_control)
 }
 
 /// Load every `*.toml` file in `dir` as a unit definition. Returns units
@@ -56,10 +72,31 @@ pub fn load_units(dir: &Path) -> anyhow::Result<Vec<UnitConfig>> {
         if path.extension().and_then(|e| e.to_str()) != Some("toml") {
             continue;
         }
+        // Whoever can write a unit file can run anything as root. Skipped
+        // rather than fatal, so one bad file can't stop the boot.
+        let mode = std::fs::metadata(&path)
+            .with_context(|| format!("reading {}", path.display()))?
+            .permissions()
+            .mode();
+        if mode & 0o002 != 0 {
+            eprintln!(
+                "apollod: ignoring {}: any user can modify it (fix with chmod o-w)",
+                path.display()
+            );
+            continue;
+        }
         let text = std::fs::read_to_string(&path)
             .with_context(|| format!("reading {}", path.display()))?;
         let unit: UnitConfig =
             toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        if !valid_name(&unit.name) {
+            eprintln!(
+                "apollod: ignoring {}: invalid unit name {:?}",
+                path.display(),
+                unit.name
+            );
+            continue;
+        }
         units.push(unit);
     }
     units.sort_by(|a, b| a.name.cmp(&b.name));
@@ -121,4 +158,29 @@ pub fn resolve_start_order(units: &[UnitConfig]) -> anyhow::Result<Vec<String>> 
         bail!("dependency cycle detected among service units (check `after` fields)");
     }
     Ok(order)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn unsafe_units_are_ignored() {
+        let dir = std::env::temp_dir().join(format!("apollod-config-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        for (file, name, mode) in [
+            ("good", "good", 0o644),
+            ("writable", "writable", 0o666),
+            ("escape", "../../etc/evil", 0o644),
+        ] {
+            let path = dir.join(format!("{file}.toml"));
+            fs::write(&path, format!("name = \"{name}\"\nexec = [\"/bin/true\"]\n")).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let units = load_units(&dir);
+        fs::remove_dir_all(&dir).unwrap();
+        let names: Vec<_> = units.unwrap().into_iter().map(|u| u.name).collect();
+        assert_eq!(names, ["good"]);
+    }
 }

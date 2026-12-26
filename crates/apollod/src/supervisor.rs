@@ -13,11 +13,15 @@ use crate::registry::UnitRuntime;
 use anyhow::Context;
 use apollo_proto::{Request, Response, UnitState};
 use nix::sys::reboot::RebootMode;
-use nix::sys::signal::{self, SigSet, Signal};
-use nix::unistd::Pid;
+use nix::errno::Errno;
+use nix::libc;
+use nix::sys::signal::{SigSet, Signal};
+use nix::unistd::{self, Gid, Group, Pid, Uid, User};
 use std::collections::HashMap;
+use std::ffi::CString;
 use std::fmt;
 use std::fs::{File, OpenOptions};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -268,9 +272,11 @@ impl Supervisor {
             Some(pid) => {
                 unit.user_stopped = true;
                 unit.state = UnitState::Stopping;
-                signal::kill(Pid::from_raw(pid as i32), Signal::SIGTERM)
-                    .map_err(|e| format!("sending SIGTERM to {name} (pid {pid}): {e}"))?;
-                Ok(())
+                match reaper::signal_child(Pid::from_raw(pid as i32), Signal::SIGTERM) {
+                    // Already gone; its exit event is on the way.
+                    Ok(()) | Err(Errno::ESRCH) => Ok(()),
+                    Err(e) => Err(format!("sending SIGTERM to {name} (pid {pid}): {e}")),
+                }
             }
             None => Err(format!("{name} is not running")),
         }
@@ -348,7 +354,7 @@ impl Supervisor {
                 eprintln!(
                     "apollod: {name} (pid {pid}) didn't stop within {timeout:?}, sending SIGKILL"
                 );
-                let _ = signal::kill(Pid::from_raw(pid as i32), Signal::SIGKILL);
+                let _ = reaper::signal_child(Pid::from_raw(pid as i32), Signal::SIGKILL);
                 escalated = true;
                 deadline = Instant::now() + Duration::from_secs(2);
                 continue;
@@ -478,9 +484,88 @@ impl Supervisor {
 /// gets unwrapped.
 fn open_unit_log(name: &str, log_dir: &Path) -> std::io::Result<(File, File)> {
     let path = log_dir.join(format!("{name}.log"));
-    let out = OpenOptions::new().create(true).append(true).open(&path)?;
+    // Owner-only, since services log things like tokens and addresses, and
+    // never through a symlink, since this runs as root.
+    let out = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)?;
+    out.set_permissions(PermissionsExt::from_mode(0o600))?; // if it's an older one
     let err = out.try_clone()?;
     Ok((out, err))
+}
+
+/// Who a unit runs as, looked up before forking.
+struct Identity {
+    uid: Option<Uid>,
+    gid: Gid,
+    groups: Vec<Gid>,
+    /// The `HOME`, `USER` and `LOGNAME` that go with `uid`.
+    env: Vec<(&'static str, String)>,
+}
+
+impl Identity {
+    /// `None` if the unit sets neither `user` nor `group`. An unknown one
+    /// is an error, so the unit fails instead of running as root.
+    fn resolve(cfg: &UnitConfig) -> anyhow::Result<Option<Self>> {
+        let gid = match &cfg.group {
+            Some(g) => Some(match g.parse() {
+                Ok(n) => Gid::from_raw(n),
+                Err(_) => {
+                    Group::from_name(g)
+                        .with_context(|| format!("looking up group '{g}'"))?
+                        .with_context(|| format!("no such group '{g}'"))?
+                        .gid
+                }
+            }),
+            None => None,
+        };
+        let Some(u) = &cfg.user else {
+            return Ok(gid.map(|gid| Self {
+                uid: None,
+                gid,
+                groups: vec![gid],
+                env: Vec::new(),
+            }));
+        };
+        let user = match u.parse() {
+            Ok(n) => User::from_uid(Uid::from_raw(n)),
+            Err(_) => User::from_name(u),
+        }
+        .with_context(|| format!("looking up user '{u}'"))?
+        .with_context(|| format!("no such user '{u}'"))?;
+        let gid = gid.unwrap_or(user.gid);
+        let name = CString::new(user.name.as_str())?;
+        Ok(Some(Self {
+            uid: Some(user.uid),
+            gid,
+            groups: unistd::getgrouplist(&name, gid)
+                .with_context(|| format!("looking up the groups of '{u}'"))?,
+            env: vec![
+                ("HOME", user.dir.to_string_lossy().into_owned()),
+                ("USER", user.name.clone()),
+                ("LOGNAME", user.name),
+            ],
+        }))
+    }
+
+    /// Switches the calling process over. Runs between fork and exec, so
+    /// only makes plain system calls.
+    fn apply(&self) -> nix::Result<()> {
+        // Groups first: after setuid there's no permission left to.
+        // Without root (dev mode) they can't be changed at all, which only
+        // matters if setgid/setuid below don't then fail as well.
+        if unistd::geteuid().is_root() {
+            unistd::setgroups(&self.groups)?;
+        }
+        unistd::setgid(self.gid)?;
+        if let Some(uid) = self.uid {
+            unistd::setuid(uid)?;
+        }
+        Ok(())
+    }
 }
 
 /// Spawns a unit's process and returns its pid. Only the pid is kept in
@@ -497,6 +582,12 @@ fn spawn_unit(name: &str, cfg: &UnitConfig, log_dir: &Path) -> anyhow::Result<u3
 
     let mut cmd = Command::new(prog);
     cmd.args(args);
+    let identity = Identity::resolve(cfg)?;
+    if let Some(id) = &identity {
+        cmd.envs(id.env.iter().map(|(k, v)| (k, v)));
+        // Inheriting the console would let it read what's typed there.
+        cmd.stdin(Stdio::null());
+    }
     for (k, v) in &cfg.env {
         cmd.env(k, v);
     }
@@ -539,10 +630,13 @@ fn spawn_unit(name: &str, cfg: &UnitConfig, log_dir: &Path) -> anyhow::Result<u3
     // before exec(), when the child is a single-threaded copy of this
     // process — only async-signal-safe operations are permitted, and
     // `pthread_sigmask` (what `thread_set_mask` calls) is safe to use
-    // there.
+    // there, as are the system calls in `Identity::apply`.
     unsafe {
-        cmd.pre_exec(|| {
+        cmd.pre_exec(move || {
             SigSet::empty().thread_set_mask()?;
+            if let Some(id) = &identity {
+                id.apply()?;
+            }
             Ok(())
         });
     }
@@ -590,5 +684,44 @@ mod tests {
             done.store(true, Ordering::Relaxed);
             result.unwrap();
         });
+    }
+
+    /// Runs a unit and returns what it printed.
+    fn output_of(cfg: &str, dir: &Path) -> anyhow::Result<String> {
+        let cfg: UnitConfig = toml::from_str(cfg).unwrap();
+        let pid = spawn_unit(&cfg.name, &cfg, dir)?;
+        let _ = nix::sys::wait::waitpid(Pid::from_raw(pid as i32), None);
+        Ok(std::fs::read_to_string(dir.join(format!("{}.log", cfg.name)))?)
+    }
+
+    #[test]
+    fn drops_privileges_or_fails() {
+        let dir = std::env::temp_dir().join(format!("apollod-user-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let missing = output_of(
+            "name = 'm'\nexec = ['/bin/true']\nuser = 'no-such-user'",
+            &dir,
+        );
+        let nobody = output_of(
+            "name = 'n'\nexec = ['/bin/sh', '-c', 'id -u; id -G; echo $USER']\nuser = 'nobody'",
+            &dir,
+        );
+        let mode = std::fs::metadata(dir.join("n.log")).map(|m| m.permissions().mode() & 0o777);
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        assert!(missing.unwrap_err().to_string().contains("no such user"));
+        if unistd::geteuid().is_root() {
+            assert_eq!(nobody.unwrap(), "65534\n65534\nnobody\n");
+            assert_eq!(mode.unwrap(), 0o600);
+        } else {
+            assert!(nobody.is_err()); // not allowed, so it must not run
+        }
+    }
+
+    #[test]
+    fn signalling_a_reaped_child_is_refused() {
+        // Not a child of ours, like a reused pid: pid 1 must be safe.
+        let r = reaper::signal_child(Pid::from_raw(1), Signal::SIGTERM);
+        assert_eq!(r, Err(Errno::ESRCH));
     }
 }

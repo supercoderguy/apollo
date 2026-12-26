@@ -14,8 +14,8 @@
 
 use crate::supervisor::{Event, ShutdownMode};
 use nix::errno::Errno;
-use nix::sys::signal::{SigSet, Signal};
-use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
+use nix::sys::signal::{kill, SigSet, Signal};
+use nix::sys::wait::{waitid, waitpid, Id, WaitPidFlag, WaitStatus};
 use nix::unistd::Pid;
 use std::sync::{mpsc, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -35,6 +35,21 @@ pub fn pause() -> MutexGuard<'static, ()> {
     // The lock guards no data, so a poisoned one is fine to keep using,
     // and the reaper has to outlive a panic on the main thread.
     REAP_LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Sends `sig` to a child, or fails with `ESRCH` if it was already reaped.
+///
+/// Once reaped, its pid can be reused by an unrelated process, and the
+/// supervisor only finds out when it gets to the exit event. A plain
+/// `kill` in between could hit that other process.
+pub fn signal_child(pid: Pid, sig: Signal) -> nix::Result<()> {
+    let _guard = pause();
+    let peek = WaitPidFlag::WEXITED | WaitPidFlag::WNOHANG | WaitPidFlag::WNOWAIT;
+    match waitid(Id::Pid(pid), peek) {
+        Err(Errno::ECHILD) => Err(Errno::ESRCH),
+        Err(e) => Err(e),
+        Ok(_) => kill(pid, sig),
+    }
 }
 
 fn signal_set() -> SigSet {
