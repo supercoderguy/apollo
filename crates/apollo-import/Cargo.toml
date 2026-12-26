@@ -8,3 +8,6 @@ description = "Converts service definitions from other init systems into apollo 
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
+
+[dev-dependencies]
+toml = "0.8"

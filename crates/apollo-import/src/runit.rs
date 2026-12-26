@@ -9,49 +9,19 @@
 //! same script directly, the same way `runsv` does — nothing about that
 //! internal logic needs to be understood or reimplemented here.
 
-use crate::common::{clean_dest, toml_string, Summary};
-use anyhow::{Context, Result};
-use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use crate::common::{absolute, executable, sorted_entries, Import, Restart, Unit};
+use anyhow::Result;
 use std::path::Path;
 
-/// Converts every service directory directly under `src` into a `*.toml`
-/// unit file under `dest` (created if missing). `src` should be the
-/// real, final location of the service directories — the generated units
+/// Converts every service directory directly under `src`. `src` should be
+/// the real, final location of the service directories — the generated units
 /// point straight at each one's `run` script there; nothing is copied.
 ///
 /// A service with a `down` file is skipped by default rather than
 /// converted — see [`convert_one`] for why — unless `include_down` is set.
-///
-/// If `clean` is set, every existing `*.toml` file directly under `dest`
-/// is removed *before* conversion starts — otherwise a service dropped
-/// from this run (e.g. one now correctly skipped for having a `down`
-/// file that an earlier, less careful import converted anyway) leaves
-/// its old generated unit behind, still there and still auto-starting,
-/// same as any other unit apollod finds in its config directory. `clean`
-/// has no way to tell an apollo-import-generated file apart from one
-/// placed in `dest` by hand — it removes every `*.toml` there.
-pub fn convert(
-    src: &Path,
-    dest: &Path,
-    force: bool,
-    include_down: bool,
-    clean: bool,
-) -> Result<Summary> {
-    fs::create_dir_all(dest)
-        .with_context(|| format!("creating destination directory {}", dest.display()))?;
-
-    let mut summary = Summary::new();
-
-    if clean {
-        clean_dest(dest, &mut summary)?;
-    }
-
-    let mut entries: Vec<_> = fs::read_dir(src)
-        .with_context(|| format!("reading runit service directory {}", src.display()))?
-        .collect::<std::io::Result<_>>()
-        .with_context(|| format!("reading entries of {}", src.display()))?;
-    entries.sort_by_key(|e| e.file_name());
+pub fn convert(src: &Path, include_down: bool) -> Result<Import> {
+    let mut import = Import::default();
+    let entries = sorted_entries(src)?;
 
     // Computed up front, by name only (not whether each one actually gets
     // imported — a `down` file or a missing `run` script could still drop
@@ -71,14 +41,10 @@ pub fn convert(
         if !path.is_dir() {
             continue;
         }
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            summary.skipped.push((
-                path.display().to_string(),
-                "non-UTF-8 directory name".into(),
-            ));
+        let Ok(name) = entry.file_name().into_string() else {
+            import.skip(path.display().to_string(), "non-UTF-8 directory name");
             continue;
         };
-        let name = name.to_string();
 
         // The udev daemon itself must not wait on its own coldplug (that's
         // already `after = [udevd]` the other way around, in
@@ -91,19 +57,7 @@ pub fn convert(
             &coldplug_afters
         };
 
-        if let Some(reason) = convert_one(
-            &path,
-            &name,
-            dest,
-            force,
-            include_down,
-            extra_after,
-            &mut summary,
-        )? {
-            summary.skipped.push((name, reason));
-        } else {
-            summary.imported.push(name);
-        }
+        import.add(&name, convert_one(&path, &name, include_down, extra_after));
     }
 
     // runit itself has no service directory for udev coldplug (`udevadm
@@ -118,21 +72,15 @@ pub fn convert(
     // `examples/network/udev-trigger.toml` exists for, automatically,
     // whenever something that looks like the udev daemon itself made it
     // into this import.
-    let udev_daemons: Vec<String> = summary
-        .imported
+    let coldplug: Vec<Unit> = import
+        .units
         .iter()
-        .filter(|n| looks_like_udev_daemon(n))
-        .cloned()
+        .filter(|u| looks_like_udev_daemon(&u.name))
+        .map(|u| coldplug_unit(&u.name))
         .collect();
-    for udev_name in udev_daemons {
-        if let Some(reason) = write_coldplug_unit(&udev_name, dest, force)? {
-            summary.skipped.push((format!("{udev_name}-coldplug"), reason));
-        } else {
-            summary.imported.push(format!("{udev_name}-coldplug"));
-        }
-    }
+    import.units.extend(coldplug);
 
-    Ok(summary)
+    Ok(import)
 }
 
 /// Heuristic: does this imported service name look like the udev/eudev
@@ -145,42 +93,30 @@ fn looks_like_udev_daemon(name: &str) -> bool {
     lower == "udevd" || lower.contains("udev")
 }
 
-/// Writes the `<udev_name>-coldplug` companion unit — see the comment in
-/// [`convert`] for why this exists. Same existence/`force` handling as
-/// [`convert_one`].
-fn write_coldplug_unit(udev_name: &str, dest: &Path, force: bool) -> Result<Option<String>> {
-    let coldplug_name = format!("{udev_name}-coldplug");
-    let dest_file = dest.join(format!("{coldplug_name}.toml"));
-    if dest_file.exists() && !force {
-        return Ok(Some(format!(
-            "{} already exists (use --force to overwrite)",
-            dest_file.display()
-        )));
+/// The `<udev_name>-coldplug` companion unit — see the comment in
+/// [`convert`] for why this exists.
+fn coldplug_unit(udev_name: &str) -> Unit {
+    Unit {
+        name: format!("{udev_name}-coldplug"),
+        origin: format!("nothing: generated alongside the imported '{udev_name}' service"),
+        // The sleep is a real wart, not a style choice: apollod has no
+        // readiness/notify protocol (unlike systemd's Type=notify for
+        // udevd), so `after` only orders start, not "actually listening".
+        exec: ["/bin/sh", "-c", "sleep 1 && udevadm trigger --action=add && udevadm settle"]
+            .map(String::from)
+            .to_vec(),
+        after: vec![udev_name.into()],
+        notes: vec![
+            "runit performs udev coldplug from its own stage-1 boot script, not as a \
+             service, so there was nothing to convert; without it, drivers that rely on \
+             udev's uevent-triggered modprobe (e.g. a NIC's) may never get loaded"
+                .into(),
+        ],
+        ..Unit::default()
     }
-
-    let toml = format!(
-        "# Generated alongside the imported '{udev_name}' service: runit performs udev\n\
-         # coldplug from its own stage-1 boot script, not as an /etc/sv service, so\n\
-         # there was nothing under the source directory for apollo-import to find and\n\
-         # convert here — without this, device driver modules that depend on udev's\n\
-         # own uevent-triggered modprobe (e.g. a NIC's) may never get loaded at all.\n\
-         name = {}\n\
-         # The sleep is a real wart, not a style choice: apollod has no readiness/notify\n\
-         # protocol (unlike systemd's Type=notify for udevd), so `after` only orders\n\
-         # start, not \"actually listening\" — see README.\n\
-         exec = [\"/bin/sh\", \"-c\", \"sleep 1 && udevadm trigger --action=add && udevadm settle\"]\n\
-         restart = \"no\"\n\
-         after = [{}]\n",
-        toml_string(&coldplug_name),
-        toml_string(udev_name),
-    );
-
-    fs::write(&dest_file, toml).with_context(|| format!("writing {}", dest_file.display()))?;
-    Ok(None)
 }
 
-/// Returns `Ok(Some(reason))` if this service was skipped, `Ok(None)` if
-/// it was imported (having already pushed any notes onto `summary`).
+/// Converts one service, or returns the reason it was skipped.
 ///
 /// `extra_after` is the `<udev_name>-coldplug` unit name(s) (see
 /// `convert`) this unit should be ordered after, if any were found in this
@@ -195,23 +131,10 @@ fn write_coldplug_unit(udev_name: &str, dest: &Path, force: bool) -> Result<Opti
 fn convert_one(
     path: &Path,
     name: &str,
-    dest: &Path,
-    force: bool,
     include_down: bool,
     extra_after: &[String],
-    summary: &mut Summary,
-) -> Result<Option<String>> {
-    let run_path = path.join("run");
-    if !run_path.is_file() {
-        return Ok(Some("no 'run' file".into()));
-    }
-    let mode = fs::metadata(&run_path)
-        .with_context(|| format!("statting {}", run_path.display()))?
-        .permissions()
-        .mode();
-    if mode & 0o111 == 0 {
-        return Ok(Some("'run' file isn't executable".into()));
-    }
+) -> Result<Unit, String> {
+    let run = executable(&path.join("run"))?;
 
     // A `down` file means this service starts disabled under runit —
     // often because it's one of several mutually-exclusive alternatives
@@ -227,25 +150,12 @@ fn convert_one(
     // --include-down opts back into converting it anyway.
     let has_down = path.join("down").exists();
     if has_down && !include_down {
-        return Ok(Some(
+        return Err(
             "has a 'down' file (starts disabled under runit, likely one of several \
              alternatives — see --include-down) — not imported"
                 .into(),
-        ));
+        );
     }
-
-    let dest_file = dest.join(format!("{name}.toml"));
-    if dest_file.exists() && !force {
-        return Ok(Some(format!(
-            "{} already exists (use --force to overwrite)",
-            dest_file.display()
-        )));
-    }
-
-    let run_abs = std::path::absolute(&run_path)
-        .with_context(|| format!("resolving absolute path for {}", run_path.display()))?;
-    let dir_abs = std::path::absolute(path)
-        .with_context(|| format!("resolving absolute path for {}", path.display()))?;
 
     let mut note_bits = Vec::new();
     if has_down {
@@ -281,45 +191,49 @@ fn convert_one(
             extra_after.join(", ")
         ));
     }
-    for n in &note_bits {
-        summary.notes.push((name.to_string(), n.clone()));
-    }
+    Ok(Unit {
+        name: name.into(),
+        origin: format!("the runit service {}", path.display()),
+        // Exec the run script directly (no `sh -c` wrapper) — same as runsv
+        // itself does, relying on the script's own shebang line.
+        exec: vec![run],
+        // runsv restarts a service's run script whenever it exits, forever,
+        // by default — runit has no native one-shot concept to map to
+        // apollo's "no"/"on-failure", so "always" is the faithful default
+        // here; edit by hand afterward for any service that's actually
+        // meant to run once.
+        restart: Restart::Always,
+        // runsv always chdirs into the service's own directory before
+        // running it, so `run` scripts routinely reference sibling files
+        // (`./env`, `./auto`, ...) by relative path — matching that here is
+        // what makes those keep working under apollo instead of failing to
+        // find them against apollod's own cwd.
+        working_dir: Some(absolute(path)?),
+        after: extra_after.to_vec(),
+        notes: note_bits,
+        ..Unit::default()
+    })
+}
 
-    let mut toml = String::new();
-    toml.push_str(&format!(
-        "# Imported from the runit service '{name}' at {}.\n",
-        path.display()
-    ));
-    for n in &note_bits {
-        toml.push_str(&format!("# NOTE: {n}\n"));
-    }
-    toml.push_str(&format!("name = {}\n", toml_string(name)));
-    // Exec the run script directly (no `sh -c` wrapper) — same as runsv
-    // itself does, relying on the script's own shebang line.
-    toml.push_str(&format!(
-        "exec = [{}]\n",
-        toml_string(&run_abs.display().to_string())
-    ));
-    // runsv restarts a service's run script whenever it exits, forever, by
-    // default — runit has no native one-shot concept to map to apollo's
-    // "no"/"on-failure", so "always" is the faithful default here; edit by
-    // hand afterward for any service that's actually meant to run once.
-    toml.push_str("restart = \"always\"\n");
-    // runsv always chdirs into the service's own directory before running
-    // it, so `run` scripts routinely reference sibling files (`./env`,
-    // `./auto`, ...) by relative path — matching that here is what makes
-    // those keep working under apollo instead of failing to find them
-    // against apollod's own cwd.
-    toml.push_str(&format!(
-        "working-dir = {}\n",
-        toml_string(&dir_abs.display().to_string())
-    ));
-    if !extra_after.is_empty() {
-        let items: Vec<String> = extra_after.iter().map(|s| toml_string(s)).collect();
-        toml.push_str(&format!("after = [{}]\n", items.join(", ")));
-    }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::testing::*;
 
-    fs::write(&dest_file, toml).with_context(|| format!("writing {}", dest_file.display()))?;
-
-    Ok(None)
+    #[test]
+    fn converts_services_and_adds_coldplug() {
+        let t = TempDir::new();
+        t.file("udevd/run", "#!/bin/sh\n");
+        t.file("dhcpcd/run", "#!/bin/sh\n");
+        t.file("agetty-ttyS9/run", "#!/bin/sh\n");
+        t.file("agetty-ttyS9/down", "");
+        t.file("empty/finish", "");
+        let i = convert(t.path(), false).unwrap();
+        assert_eq!(unit(&i, "dhcpcd").after, ["udevd-coldplug"]);
+        assert!(unit(&i, "udevd").after.is_empty());
+        assert_eq!(unit(&i, "udevd-coldplug").after, ["udevd"]);
+        assert!(unit(&i, "dhcpcd").exec[0].ends_with("/dhcpcd/run"));
+        assert!(skip_reason(&i, "agetty-ttyS9").contains("down"));
+        assert!(skip_reason(&i, "empty").contains("run"));
+    }
 }

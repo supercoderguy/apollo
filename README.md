@@ -98,7 +98,8 @@ Concretely:
   since none of it makes sense unless apollod actually is the init
   process for this boot.
 - **`ipc.rs`** — accepts connections on the control socket; each
-  connection is one `Request` in, one `Response` out.
+  connection is one `Request` in, one `Response` out. Only root (or the
+  user apollod runs as) is allowed to connect.
 - **`main.rs`** — wires the above together, and is where PID 1's
   never-exit constraint is actually enforced: `boot()` (the real startup
   sequence) runs inside `catch_unwind`, and both a panic and a normal
@@ -118,6 +119,8 @@ exec = ["/usr/sbin/sshd", "-D"]
 restart = "on-failure"   # "no" (default) | "always" | "on-failure"
 after = ["network.target"]
 working-dir = "/etc/sshd" # optional; unset inherits apollod's own cwd
+user = "nobody"           # optional; unset runs as apollod's own user (root)
+group = "nogroup"         # optional; unset uses the user's own group
 
 [env]
 SOME_VAR = "value"
@@ -131,6 +134,12 @@ SOME_VAR = "value"
   command that relies on relative paths — `apollo-import runit` sets it
   automatically (see below) to match `runsv`'s own chdir-before-exec
   behavior.
+- `user`/`group` take a name or a number. The unit also gets that user's
+  supplementary groups and `HOME`/`USER`/`LOGNAME`, and no console input.
+  If either doesn't exist the unit fails to start; it never falls back to
+  root.
+- A unit file that any user can modify is ignored, as is one whose `name`
+  is empty or contains `/` or control characters.
 - Restart attempts are capped at 5 per unit per daemon run (see
   `MAX_RESTARTS` in `supervisor.rs`) to avoid burning CPU on a crash loop.
   A unit that hits the cap is marked `failed` and left alone. Each
@@ -141,7 +150,7 @@ SOME_VAR = "value"
 - Every unit's stdout/stderr goes to its own `/var/log/apollo/<name>.log`
   (`--log-dir` on apollod to change where), not to whatever console
   apollod itself inherited — see the `supervisor.rs` bullet under
-  Architecture.
+  Architecture. Only root can read these logs.
 
 ### Importing services from runit
 
@@ -295,6 +304,10 @@ common case:
   `systemd.service(5)`). Only one `ExecStart=` is supported; extra ones
   (legal for `Type=oneshot`, which chains them) are dropped with a note.
 - `Environment=` → `env`; `WorkingDirectory=` → `working-dir`.
+- `User=`/`Group=` → `user`/`group`. If who to run it as can't be carried
+  over (`DynamicUser=`, a `%`-specifier, or a drop-in that changes it), the
+  unit is skipped instead of being imported to run as root. **Units
+  imported before this was supported run as root: re-import them.**
 - `Restart=always` → `"always"`; `on-failure`/`on-abnormal`/
   `on-watchdog`/`on-abort` → `"on-failure"`; anything else (including
   unset, i.e. systemd's own default) → `"no"`.
@@ -308,15 +321,14 @@ A handful of things systemd supports have no apollo equivalent (yet) and
 just get a warning printed plus a `# NOTE:` comment in the generated file,
 same as the runit importer's own unsupported cases:
 
-- `User=`/`Group=` — apollo doesn't drop privileges itself; the imported
-  unit runs as whatever apollod runs as (root, on a real boot) unless its
-  own command drops privileges (e.g. wrap it in `setpriv`/`su` by hand).
 - `Type=` other than `simple`/`exec` — no readiness/notify protocol
   (`Type=notify`/`dbus`), no double-fork detection (`Type=forking`), no
   one-shot concept (`Type=oneshot`): every imported unit is supervised
   like `Type=simple` regardless.
+- Sandboxing (`ProtectSystem=`, `CapabilityBoundingSet=`,
+  `NoNewPrivileges=`, ...) — the service runs with fewer restrictions.
 - `EnvironmentFile=`, `WorkingDirectory=~`, drop-in directories
-  (`*.d/*.conf`), line continuations, `%`-specifiers (`%i`, `%n`, ...),
+  (`*.d/*.conf`), `%`-specifiers (`%i`, `%n`, ...),
   and templated units (`foo@.service`) — none of these are read; if
   present, the unit is still imported (unless nothing usable is left in
   `ExecStart=`), just without whatever that piece would have added.
@@ -327,6 +339,43 @@ This is newer and narrower than the runit importer above and hasn't been
 exercised against a real systemd-managed machine yet (built and reviewed
 only) — expect to hand-fix a generated unit's `exec`/`env` for anything
 more elaborate than a plain `ExecStart=/path/to/binary --flags` line.
+
+### Importing services from OpenRC, SysV init, dinit and s6
+
+```
+apollo-import openrc   /etc/runlevels/default <dest> --inittab /etc/inittab
+apollo-import sysvinit /etc/rc2.d             <dest> --inittab /etc/inittab
+apollo-import dinit    /etc/dinit.d           <dest> --only boot
+apollo-import s6       <service-or-source-dir> <dest> [--only <bundle>]
+```
+
+`--force`/`--clean` behave as they do for `runit`. Anything that can't be
+converted faithfully is skipped with a reason, and anything lost in
+conversion is printed and left as a `# NOTE:` in the unit. Read both before
+booting.
+
+- **OpenRC** — reads each script's variables (`command`, `command_args`,
+  `command_user`, `directory`, ...) and `depend()`, plus `/etc/conf.d`
+  (`--conf-dir`), without running any of it. Scripts with their own
+  `start()`, or settings that need a real shell to work out, are skipped.
+- **SysV init** — each unit runs the init script's `start` once, in
+  sequence order. apollo doesn't track the daemon that leaves behind, so it
+  can't stop or restart it. Use the runlevel the machine boots into:
+  `rc2.d` on Debian, `rc3.d` or `rc5.d` elsewhere. `rcS.d` isn't covered.
+- **dinit** — `process`, `scripted` and `bgprocess` services, including
+  `run-as`. `--only boot` limits it to what dinit starts at boot.
+- **s6** — plain service directories, and s6-rc *source* definitions
+  (`longrun`, `oneshot`, `bundle`). Logger services are skipped. `--only`
+  limits it to a bundle or service and what it depends on.
+
+On OpenRC and SysV init, `--inittab` also imports that file's `respawn`
+entries, which is usually where the **login prompts** are. Without a getty
+unit from there or [below](#getty), the machine boots with no way to log
+in. udev is usually started outside these directories too: see
+[Network](#network).
+
+These importers have only been tested on sample files and a Debian-style
+`/etc/rc2.d`, not by booting a machine that uses any of these inits.
 
 ### Getty
 
@@ -666,8 +715,8 @@ something changes `/sbin/init` back.
 Run it as root, on the machine it's installing onto (same "build on the
 VM itself" reasoning as step 1 above — a binary built elsewhere isn't
 guaranteed to run here). It only knows how to import from runit right
-now (same as `apollo-import` itself — see above), and refuses to run
-against anything else by checking PID 1 directly rather than guessing
+now (for anything else, run `apollo-import` yourself and check the result
+first), and refuses to run against anything else by checking PID 1 directly rather than guessing
 from installed packages.
 
 Before touching `/sbin/init` it backs up whatever's there now —

@@ -74,15 +74,16 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # --- detect the current init and where its enabled services live -----------
 #
-# apollo-import only knows how to read runit service directories right
-# now (see crates/apollo-import) — check PID 1 directly rather than
+# Only automated for runit: imports from other inits are newer and need
+# their output checked by hand before booting on it. Check PID 1 directly rather than
 # guessing from installed packages, since e.g. Void without apollo is
 # always runit under PID 1 regardless of what else is on disk.
 init_comm="$(cat /proc/1/comm 2>/dev/null || true)"
 if [ "$init_comm" != "runit" ]; then
-    echo "error: apollo-import only supports importing from runit right now" >&2
-    echo "       (PID 1 here is '$init_comm', not runit) — see crates/apollo-import" >&2
-    echo "       for adding another source, or write units under $CONFIG_DIR by hand." >&2
+    echo "error: this script only knows how to switch over from runit" >&2
+    echo "       (PID 1 here is '$init_comm'). For systemd, OpenRC, SysV init, dinit" >&2
+    echo "       or s6, run apollo-import yourself into $CONFIG_DIR and check the" >&2
+    echo "       result; see README.md." >&2
     exit 1
 fi
 
