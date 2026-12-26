@@ -8,6 +8,7 @@
 
 use crate::config::{RestartPolicy, UnitConfig};
 use crate::mounts;
+use crate::reaper;
 use crate::registry::UnitRuntime;
 use anyhow::Context;
 use apollo_proto::{Request, Response, UnitState};
@@ -297,7 +298,11 @@ impl Supervisor {
             nix::unistd::sync();
 
             eprintln!("apollod: unmounting filesystems");
-            match Command::new("umount").args(["-a", "-r"]).status() {
+            let umount = {
+                let _guard = reaper::pause();
+                Command::new("umount").args(["-a", "-r"]).status()
+            };
+            match umount {
                 Ok(status) if status.success() => eprintln!("apollod: umount -a -r succeeded"),
                 Ok(status) => eprintln!("apollod: umount -a -r exited with {status}"),
                 Err(e) => eprintln!("apollod: failed to run umount: {e}"),
@@ -542,9 +547,48 @@ fn spawn_unit(name: &str, cfg: &UnitConfig, log_dir: &Path) -> anyhow::Result<u3
         });
     }
 
+    // If the exec fails, spawn() waits on the child itself, and panics if
+    // the reaper got to it first.
+    let _guard = reaper::pause();
     let child = cmd
         .spawn()
         .with_context(|| format!("spawning unit '{name}' ({prog})"))?;
 
     Ok(child.id())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// A unit whose program doesn't exist must come back as an `Err`, even
+    /// with the reaper racing to collect the failed child. This used to
+    /// panic inside std ("wait() should either return Ok or panic") and
+    /// hang the boot.
+    #[test]
+    fn missing_program_is_an_error_while_reaper_is_draining() {
+        let cfg: UnitConfig =
+            toml::from_str("name = \"missing\"\nexec = [\"/nonexistent/program\"]").unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let done = AtomicBool::new(false);
+
+        thread::scope(|s| {
+            s.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    reaper::drain(&tx);
+                }
+            });
+            let result = std::panic::catch_unwind(|| {
+                for _ in 0..500 {
+                    let err = spawn_unit("missing", &cfg, Path::new("/nonexistent")).unwrap_err();
+                    let io = err.downcast_ref::<std::io::Error>().unwrap();
+                    assert_eq!(io.kind(), std::io::ErrorKind::NotFound);
+                }
+            });
+            // Always release the drain thread, or a failure would hang here.
+            done.store(true, Ordering::Relaxed);
+            result.unwrap();
+        });
+    }
 }

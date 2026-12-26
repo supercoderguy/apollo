@@ -17,8 +17,25 @@ use nix::errno::Errno;
 use nix::sys::signal::{SigSet, Signal};
 use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
 use nix::unistd::Pid;
-use std::sync::mpsc;
+use std::sync::{mpsc, Mutex, MutexGuard, PoisonError};
 use std::thread;
+
+/// Held by [`drain`] while it reaps, and by anyone using a std `Command`.
+static REAP_LOCK: Mutex<()> = Mutex::new(());
+
+/// Keeps the reaper from collecting any child until the guard is dropped.
+///
+/// Hold this across every `Command::spawn()`/`status()`. Std waits on the
+/// child itself in `status()`, and also inside `spawn()` when the exec
+/// fails (e.g. the program doesn't exist). If the reaper's `waitpid(-1)`
+/// gets there first, std's wait fails with `ECHILD`: `status()` returns
+/// that as an error, and `spawn()` panics. Exits that happen while this is
+/// held aren't lost; the reaper collects them once it's released.
+pub fn pause() -> MutexGuard<'static, ()> {
+    // The lock guards no data, so a poisoned one is fine to keep using,
+    // and the reaper has to outlive a panic on the main thread.
+    REAP_LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 fn signal_set() -> SigSet {
     let mut set = SigSet::empty();
@@ -80,7 +97,8 @@ fn run(events_tx: mpsc::Sender<Event>) {
 /// A single SIGCHLD delivery can stand for more than one exit — signals
 /// don't queue 1:1 with events — so keep reaping with `WNOHANG` until
 /// there's genuinely nothing left ready.
-fn drain(events_tx: &mpsc::Sender<Event>) {
+pub(crate) fn drain(events_tx: &mpsc::Sender<Event>) {
+    let _guard = pause();
     loop {
         match waitpid(None, Some(WaitPidFlag::WNOHANG)) {
             Ok(WaitStatus::StillAlive) => break,
