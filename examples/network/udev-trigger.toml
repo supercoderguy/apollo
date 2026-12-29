@@ -14,4 +14,5 @@
 name = "udev-trigger"
 exec = ["/bin/sh", "-c", "sleep 1 && udevadm trigger --action=add && udevadm settle"]
 restart = "no"
+oneshot = true # units after this one wait until it is done
 after = ["udevd"]

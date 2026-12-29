@@ -102,6 +102,7 @@ fn convert_one(
             }
         }
         Some("oneshot") => {
+            unit.oneshot = true;
             let up = dir.join("up");
             let text = fs::read_to_string(&up).map_err(|e| format!("reading 'up': {e}"))?;
             if text.lines().all(|l| l.trim().is_empty() || l.trim().starts_with('#')) {

@@ -175,7 +175,10 @@ fn convert_one(name: &str, s: &Service, src: &Path) -> Result<Unit, String> {
                 Restart::OnFailure
             }
         },
-        Some("scripted") => Restart::No,
+        Some("scripted") => {
+            unit.oneshot = true;
+            Restart::No
+        }
         Some("bgprocess") => {
             unit.notes.push(
                 "forks into the background, so apollo can't stop or restart the daemon; \

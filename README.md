@@ -134,6 +134,9 @@ SOME_VAR = "value"
   command that relies on relative paths — `apollo-import runit` sets it
   automatically (see below) to match `runsv`'s own chdir-before-exec
   behavior.
+- `oneshot = true` marks a unit that runs once and exits, like a setup
+  step. At boot, units that are `after` it wait until it has finished (30s
+  at most), where normally they'd only wait until it has started.
 - `user`/`group` take a name or a number. The unit also gets that user's
   supplementary groups and `HOME`/`USER`/`LOGNAME`, and no console input.
   If either doesn't exist the unit fails to start; it never falls back to
@@ -262,11 +265,19 @@ up (`no valid interfaces found`, `no interfaces have a carrier`) before
 (`dev: loaded udev` in its log), never noticed the interface appear
 afterward either. There's no general way for this tool to know which
 imported services care about hardware being present and which don't, so
-every unit pays the same ~1s ordering cost rather than guessing. This
+every unit except login prompts waits for coldplug to finish. This
 only affects newly generated unit files — like the `--clean` fix above,
 a machine already running units from an older import needs to actually
 re-run `apollo-import runit ... --clean --force` (then restart the
 affected units, or reboot) before this ordering takes effect there.
+
+**Scripts that call `sv` get apollo's own.** Void's `NetworkManager` and
+`lightdm`, among others, start with `sv check dbus || exit 1`. runit's `sv`
+only talks to runit, so under apollo that always failed and took the service
+with it (found on a real boot). `install.sh` therefore puts a stand-in
+in `/apollo/compat`, which apollod adds to the front of its units' `PATH`. It
+covers `status`, `check` (including the service's own `check` script), `up`,
+`start`, `down`, `stop` and `restart`. Your own shell keeps the real one.
 
 Two more things about a source service have no apollo equivalent (yet)
 and just get a warning printed plus a `# NOTE:` comment in the generated
@@ -326,10 +337,10 @@ A handful of things systemd supports have no apollo equivalent (yet) and
 just get a warning printed plus a `# NOTE:` comment in the generated file,
 same as the runit importer's own unsupported cases:
 
-- `Type=` other than `simple`/`exec` — no readiness/notify protocol
-  (`Type=notify`/`dbus`), no double-fork detection (`Type=forking`), no
-  one-shot concept (`Type=oneshot`): every imported unit is supervised
-  like `Type=simple` regardless.
+- `Type=` other than `simple`/`exec`/`oneshot` — no readiness/notify protocol
+  (`Type=notify`/`dbus`) and no double-fork detection (`Type=forking`):
+  these are supervised like `Type=simple`. `Type=oneshot` becomes
+  `oneshot = true`.
 - Sandboxing (`ProtectSystem=`, `CapabilityBoundingSet=`,
   `NoNewPrivileges=`, ...) — the service runs with fewer restrictions.
 - `EnvironmentFile=`, `WorkingDirectory=~`, drop-in directories

@@ -447,6 +447,10 @@ for bin in "${BINARIES[@]}"; do
     install -m 755 "$BIN_DIR/$bin" "$INSTALL_DIR/$bin.new"
     mv -f "$INSTALL_DIR/$bin.new" "$INSTALL_DIR/$bin"
 done
+# Tools that imported scripts expect from their old init. Only apollo's own
+# units see this directory, so the real ones keep working elsewhere.
+install -d -m 755 "$INSTALL_DIR/compat"
+ln -sfn ../apolloctl "$INSTALL_DIR/compat/sv"
 if [ ! -e "$CTL_LINK" ] && [ ! -L "$CTL_LINK" ] && [ -d "$(dirname "$CTL_LINK")" ]; then
     ln -s "$INSTALL_DIR/apolloctl" "$CTL_LINK"
 fi

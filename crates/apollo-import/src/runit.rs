@@ -50,7 +50,11 @@ pub fn convert(src: &Path, include_down: bool) -> Result<Import> {
         // already `after = [udevd]` the other way around, in
         // `write_coldplug_unit` — this would be a cycle) — and there's
         // nothing to add anyway if no udev daemon was found at all.
-        let extra_after: &[String] = if coldplug_afters.is_empty() || looks_like_udev_daemon(&name)
+        // Nor do login prompts: they don't need it, and are what's left to
+        // log in with if it hangs.
+        let extra_after: &[String] = if coldplug_afters.is_empty()
+            || looks_like_udev_daemon(&name)
+            || name.contains("getty")
         {
             &[]
         } else {
@@ -105,6 +109,7 @@ fn coldplug_unit(udev_name: &str) -> Unit {
         exec: ["/bin/sh", "-c", "sleep 1 && udevadm trigger --action=add && udevadm settle"]
             .map(String::from)
             .to_vec(),
+        oneshot: true,
         after: vec![udev_name.into()],
         notes: vec![
             "runit performs udev coldplug from its own stage-1 boot script, not as a \
@@ -245,6 +250,7 @@ mod tests {
         assert_eq!(unit(&i, "dhcpcd").after, ["udevd-coldplug"]);
         assert!(unit(&i, "udevd").after.is_empty());
         assert_eq!(unit(&i, "udevd-coldplug").after, ["udevd"]);
+        assert!(unit(&i, "udevd-coldplug").oneshot);
         assert!(unit(&i, "dhcpcd").exec[0].ends_with("/dhcpcd/run"));
         assert!(skip_reason(&i, "agetty-ttyS9").contains("down"));
         assert!(skip_reason(&i, "empty").contains("run"));

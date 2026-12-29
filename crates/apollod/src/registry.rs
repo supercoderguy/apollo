@@ -38,6 +38,7 @@ impl UnitRuntime {
             pid: self.pid,
             restart_count: self.restart_count,
             exit_status: self.exit_status.clone(),
+            working_dir: self.config.working_dir.clone(),
         }
     }
 }

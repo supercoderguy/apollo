@@ -8,12 +8,17 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::io::{self, Read, Write};
+use std::path::PathBuf;
 
 /// Default path of the control socket `apollod` listens on and `apolloctl`
 /// connects to, when neither overrides it. Requires permission to create
 /// `/run/apollo/` (i.e. root, or a system with a writable `/run`), so local
 /// development typically overrides this via `--socket`.
 pub const DEFAULT_SOCKET_PATH: &str = "/run/apollo/control.sock";
+
+/// Set by `apollod` for its units, so an `apolloctl` they run finds it even
+/// if it isn't at [`DEFAULT_SOCKET_PATH`].
+pub const SOCKET_ENV: &str = "APOLLO_SOCKET";
 
 /// A request sent from `apolloctl` to `apollod`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -60,6 +65,8 @@ pub struct UnitInfo {
     pub pid: Option<u32>,
     pub restart_count: u32,
     pub exit_status: Option<String>,
+    #[serde(default)]
+    pub working_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

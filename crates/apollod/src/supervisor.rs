@@ -11,14 +11,14 @@ use crate::mounts;
 use crate::reaper;
 use crate::registry::UnitRuntime;
 use anyhow::Context;
-use apollo_proto::{Request, Response, UnitState};
+use apollo_proto::{Request, Response, UnitState, SOCKET_ENV};
 use nix::sys::reboot::RebootMode;
 use nix::errno::Errno;
 use nix::libc;
 use nix::sys::signal::{SigSet, Signal};
 use nix::unistd::{self, Gid, Group, Pid, Uid, User};
 use std::collections::HashMap;
-use std::ffi::CString;
+use std::ffi::{CString, OsString};
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -49,6 +49,10 @@ const RESTART_BACKOFF: Duration = Duration::from_secs(1);
 /// SIGTERM before giving up and sending SIGKILL.
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How long units wait for a `oneshot` one they're `after`. A step that
+/// hangs shouldn't keep the rest of the system from coming up.
+const ONESHOT_TIMEOUT: Duration = Duration::from_secs(30);
+
 pub enum Event {
     /// A request from an `apolloctl` connection, with a channel to send
     /// the reply back on.
@@ -73,6 +77,8 @@ pub enum Event {
     /// A policy-driven auto-restart's backoff (`RESTART_BACKOFF`) has
     /// elapsed — see `Supervisor::schedule_restart`.
     RestartDue(String),
+    /// A `oneshot` unit has had its `ONESHOT_TIMEOUT` since boot started it.
+    OneshotOverdue(String),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -121,23 +127,48 @@ pub struct Supervisor {
     /// The order units were started in at boot, so [`Supervisor::shutdown`]
     /// can stop them in the reverse of it.
     boot_order: Vec<String>,
+    /// Units boot hasn't started yet, in order, because they're `after` a
+    /// `oneshot` that isn't done.
+    waiting: Vec<String>,
+    /// `oneshot` units nothing waits for anymore.
+    overdue: Vec<String>,
+    spawn: SpawnSettings,
+}
+
+/// What every unit is started with.
+struct SpawnSettings {
     /// Directory each unit's stdout/stderr is captured into — see
     /// `spawn_unit`.
     log_dir: PathBuf,
+    /// Put first in units' `PATH`: stand-ins for other inits' tools that
+    /// imported scripts call, such as runit's `sv`. Installed next to
+    /// apollod by install.sh.
+    compat_dir: Option<PathBuf>,
+    socket: PathBuf,
 }
 
 impl Supervisor {
     /// Creates a new supervisor and returns it along with a sender clients
     /// (the IPC server, the reaper thread) can use to post it events.
-    pub fn new(log_dir: PathBuf) -> (Self, mpsc::Sender<Event>) {
+    pub fn new(log_dir: PathBuf, socket: &Path) -> (Self, mpsc::Sender<Event>) {
         let (tx, rx) = mpsc::channel();
+        let compat_dir = std::env::current_exe()
+            .ok()
+            .and_then(|exe| Some(exe.parent()?.join("compat")))
+            .filter(|dir| dir.is_dir());
         (
             Self {
                 units: HashMap::new(),
                 events_rx: rx,
                 events_tx: tx.clone(),
                 boot_order: Vec::new(),
-                log_dir,
+                waiting: Vec::new(),
+                overdue: Vec::new(),
+                spawn: SpawnSettings {
+                    log_dir,
+                    compat_dir,
+                    socket: std::path::absolute(socket).unwrap_or_else(|_| socket.into()),
+                },
             },
             tx,
         )
@@ -149,11 +180,39 @@ impl Supervisor {
         }
     }
 
-    pub fn start_all(&mut self, order: &[String]) {
-        self.boot_order = order.to_vec();
-        for name in order {
-            self.start_unit(name);
+    pub fn start_all(&mut self, order: Vec<String>) {
+        self.waiting = order.clone();
+        self.boot_order = order;
+        self.start_ready();
+    }
+
+    /// Starts every waiting unit that has nothing left to wait for.
+    fn start_ready(&mut self) {
+        let mut i = 0;
+        while i < self.waiting.len() {
+            if self.is_blocked(&self.waiting[i]) {
+                i += 1;
+                continue;
+            }
+            // Dependencies come first in `waiting`, so one pass is enough.
+            let name = self.waiting.remove(i);
+            self.start_unit(&name);
+            if self.units.get(&name).is_some_and(|u| u.config.oneshot) {
+                self.send_later(ONESHOT_TIMEOUT, Event::OneshotOverdue(name));
+            }
         }
+    }
+
+    fn is_blocked(&self, name: &str) -> bool {
+        let Some(unit) = self.units.get(name) else {
+            return false;
+        };
+        unit.config.after.iter().any(|dep| {
+            self.waiting.contains(dep)
+                || self.units.get(dep).is_some_and(|d| {
+                    d.config.oneshot && d.pid.is_some() && !self.overdue.contains(dep)
+                })
+        })
     }
 
     /// Blocks, processing events, until the channel is closed (i.e. every
@@ -185,7 +244,17 @@ impl Supervisor {
                 } => self.handle_exit(pid, status, success),
                 Event::Shutdown(mode) => self.shutdown(mode),
                 Event::RestartDue(name) => self.start_unit(&name),
+                Event::OneshotOverdue(name) => {
+                    if self.units.get(&name).is_some_and(|u| u.pid.is_some()) {
+                        eprintln!(
+                            "apollod: {name} still isn't done after {ONESHOT_TIMEOUT:?}, \
+                             starting the units waiting for it anyway"
+                        );
+                        self.overdue.push(name);
+                    }
+                }
             }
+            self.start_ready();
         }
     }
 
@@ -243,13 +312,14 @@ impl Supervisor {
     }
 
     fn start_unit(&mut self, name: &str) {
+        self.waiting.retain(|w| w != name);
         let Some(unit) = self.units.get_mut(name) else {
             return;
         };
         if matches!(unit.state, UnitState::Running | UnitState::Stopping) {
             return;
         }
-        match spawn_unit(name, &unit.config, &self.log_dir) {
+        match spawn_unit(name, &unit.config, &self.spawn) {
             Ok(pid) => {
                 unit.pid = Some(pid);
                 unit.state = UnitState::Running;
@@ -277,6 +347,10 @@ impl Supervisor {
                     Ok(()) | Err(Errno::ESRCH) => Ok(()),
                     Err(e) => Err(format!("sending SIGTERM to {name} (pid {pid}): {e}")),
                 }
+            }
+            None if self.waiting.iter().any(|w| w == name) => {
+                self.waiting.retain(|w| w != name);
+                Ok(())
             }
             None => Err(format!("{name} is not running")),
         }
@@ -378,7 +452,7 @@ impl Supervisor {
                     let _ = resp_tx.send(Response::Error("apollod is shutting down".into()));
                 }
                 Ok(Event::Shutdown(_)) => {} // already shutting down, ignore
-                Ok(Event::RestartDue(_)) => {} // ditto — don't restart into a shutdown
+                Ok(Event::RestartDue(_) | Event::OneshotOverdue(_)) => {} // ditto — don't restart into a shutdown
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
                 Err(mpsc::RecvTimeoutError::Timeout) => {} // loop, re-check the deadline
             }
@@ -456,11 +530,14 @@ impl Supervisor {
     /// even if something else (a manual `apolloctl start`/`stop`) already
     /// changed the unit's state by the time it lands.
     fn schedule_restart(&self, name: &str) {
+        self.send_later(RESTART_BACKOFF, Event::RestartDue(name.to_string()));
+    }
+
+    fn send_later(&self, delay: Duration, event: Event) {
         let tx = self.events_tx.clone();
-        let name = name.to_string();
         thread::spawn(move || {
-            thread::sleep(RESTART_BACKOFF);
-            let _ = tx.send(Event::RestartDue(name));
+            thread::sleep(delay);
+            let _ = tx.send(event);
         });
     }
 
@@ -574,7 +651,7 @@ impl Identity {
 /// child regardless of who spawned it, so there's no per-unit "wait for
 /// exit" thread here anymore; stopping a unit means signalling that pid,
 /// not holding onto a `Child`.
-fn spawn_unit(name: &str, cfg: &UnitConfig, log_dir: &Path) -> anyhow::Result<u32> {
+fn spawn_unit(name: &str, cfg: &UnitConfig, settings: &SpawnSettings) -> anyhow::Result<u32> {
     let (prog, args) = cfg
         .exec
         .split_first()
@@ -588,8 +665,21 @@ fn spawn_unit(name: &str, cfg: &UnitConfig, log_dir: &Path) -> anyhow::Result<u3
         // Inheriting the console would let it read what's typed there.
         cmd.stdin(Stdio::null());
     }
+    cmd.env(SOCKET_ENV, &settings.socket);
     for (k, v) in &cfg.env {
         cmd.env(k, v);
+    }
+    if let Some(dir) = &settings.compat_dir {
+        let rest = cfg
+            .env
+            .get("PATH")
+            .map(OsString::from)
+            .or_else(|| std::env::var_os("PATH"))
+            .unwrap_or_else(|| mounts::DEFAULT_PATH.into());
+        let mut path = OsString::from(dir);
+        path.push(":");
+        path.push(rest);
+        cmd.env("PATH", path);
     }
     if let Some(dir) = &cfg.working_dir {
         cmd.current_dir(dir);
@@ -605,6 +695,7 @@ fn spawn_unit(name: &str, cfg: &UnitConfig, log_dir: &Path) -> anyhow::Result<u3
     // file itself can't be opened, e.g. `log_dir` doesn't exist and isn't
     // writable (typical of dev/test mode — see README) — a unit failing to
     // start over a logging problem alone would be a strange way to fail.
+    let log_dir = &settings.log_dir;
     match open_unit_log(name, log_dir) {
         Ok((out, err)) => {
             cmd.stdout(Stdio::from(out));
@@ -656,6 +747,44 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    fn settings(log_dir: impl Into<PathBuf>) -> SpawnSettings {
+        SpawnSettings {
+            log_dir: log_dir.into(),
+            compat_dir: None,
+            socket: PathBuf::new(),
+        }
+    }
+
+    /// Units after a oneshot start once it's done or overdue, not before.
+    #[test]
+    fn units_wait_for_a_oneshot_to_finish() {
+        let (mut sup, _tx) = Supervisor::new("/nonexistent".into(), Path::new("s"));
+        let unit = |name: &str, extra: &str| -> UnitConfig {
+            toml::from_str(&format!("name = '{name}'\nexec = ['/bin/sleep', '0']\n{extra}")).unwrap()
+        };
+        sup.load(vec![
+            unit("setup", "oneshot = true"),
+            unit("a", "after = ['setup']"),
+            unit("b", "after = ['a']"),
+            unit("free", ""),
+        ]);
+        let started = |s: &Supervisor, n: &str| s.units[n].pid.is_some();
+        sup.start_all(["setup", "free", "a", "b"].map(String::from).to_vec());
+        assert!(started(&sup, "setup") && started(&sup, "free"));
+        assert_eq!(sup.waiting, ["a", "b"]);
+
+        // Something else exiting doesn't release them.
+        let free = sup.units["free"].pid.unwrap();
+        sup.handle_exit(free, "x".into(), true);
+        sup.start_ready();
+        assert!(!started(&sup, "a"));
+
+        let setup = sup.units["setup"].pid.unwrap();
+        sup.handle_exit(setup, "x".into(), true);
+        sup.start_ready();
+        assert!(started(&sup, "a") && started(&sup, "b"));
+    }
+
     /// A unit whose program doesn't exist must come back as an `Err`, even
     /// with the reaper racing to collect the failed child. This used to
     /// panic inside std ("wait() should either return Ok or panic") and
@@ -675,7 +804,7 @@ mod tests {
             });
             let result = std::panic::catch_unwind(|| {
                 for _ in 0..500 {
-                    let err = spawn_unit("missing", &cfg, Path::new("/nonexistent")).unwrap_err();
+                    let err = spawn_unit("missing", &cfg, &settings("/nonexistent")).unwrap_err();
                     let io = err.downcast_ref::<std::io::Error>().unwrap();
                     assert_eq!(io.kind(), std::io::ErrorKind::NotFound);
                 }
@@ -689,7 +818,7 @@ mod tests {
     /// Runs a unit and returns what it printed.
     fn output_of(cfg: &str, dir: &Path) -> anyhow::Result<String> {
         let cfg: UnitConfig = toml::from_str(cfg).unwrap();
-        let pid = spawn_unit(&cfg.name, &cfg, dir)?;
+        let pid = spawn_unit(&cfg.name, &cfg, &settings(dir))?;
         let _ = nix::sys::wait::waitpid(Pid::from_raw(pid as i32), None);
         Ok(std::fs::read_to_string(dir.join(format!("{}.log", cfg.name)))?)
     }

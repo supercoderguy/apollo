@@ -44,6 +44,10 @@ pub struct UnitConfig {
     /// explicitly to match.
     #[serde(default, rename = "working-dir")]
     pub working_dir: Option<PathBuf>,
+    /// Runs once and then exits, like a setup step. Units with this one in
+    /// their `after` wait until it's done, not just started.
+    #[serde(default)]
+    pub oneshot: bool,
     /// User to run as, by name or number. Unset means apollod's own, i.e.
     /// root on a real boot. If it doesn't exist the unit fails to start;
     /// it never falls back to root.

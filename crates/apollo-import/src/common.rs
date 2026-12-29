@@ -37,6 +37,8 @@ pub struct Unit {
     pub origin: String,
     pub exec: Vec<String>,
     pub restart: Restart,
+    /// Runs once; units after it wait for it to finish.
+    pub oneshot: bool,
     pub working_dir: Option<String>,
     pub user: Option<String>,
     pub group: Option<String>,
@@ -299,6 +301,9 @@ fn render(u: &Unit) -> String {
     t.push_str(&format!("name = {}\n", toml_string(&u.name)));
     t.push_str(&format!("exec = {}\n", list(&u.exec)));
     t.push_str(&format!("restart = \"{}\"\n", u.restart.as_str()));
+    if u.oneshot {
+        t.push_str("oneshot = true\n");
+    }
     for (key, value) in [
         ("user", &u.user),
         ("group", &u.group),

@@ -91,6 +91,7 @@ fn convert_script(name: &str, path: &Path) -> Result<Unit, String> {
         name: name.into(),
         origin: format!("the SysV init script {exec}"),
         exec: vec![exec, "start".into()],
+        oneshot: true, // init waits for each one too
         notes: vec![
             "runs the init script's 'start' once: apollo doesn't track the daemon it \
              forks, so `apolloctl stop` won't stop it and it isn't restarted if it dies"

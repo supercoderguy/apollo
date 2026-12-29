@@ -153,16 +153,14 @@ fn convert_one(path: &Path, name: &str) -> Result<Unit, String> {
         ));
     }
 
-    if let Some(ty) = first(&unit, "Service", "Type") {
-        if ty != "simple" && ty != "exec" {
-            note_bits.push(format!(
-                "Type={ty} — apollo has no readiness/notify protocol (unlike systemd's \
-                 Type=notify/dbus, or Type=forking's double-fork detection) and no \
-                 one-shot concept (Type=oneshot); treated like Type=simple, so `after` \
-                 only orders start, not \"actually ready\", and the unit is still \
-                 restarted/supervised as a long-running process"
-            ));
-        }
+    let ty = first(&unit, "Service", "Type").unwrap_or("simple");
+    let oneshot = ty == "oneshot";
+    if !matches!(ty, "simple" | "exec" | "oneshot") {
+        note_bits.push(format!(
+            "Type={ty} — apollo has no readiness/notify protocol (unlike systemd's \
+             Type=notify/dbus, or Type=forking's double-fork detection); treated like \
+             Type=simple, so `after` only orders start, not \"actually ready\""
+        ));
     }
 
     let restart = match first(&unit, "Service", "Restart") {
@@ -192,6 +190,7 @@ fn convert_one(path: &Path, name: &str) -> Result<Unit, String> {
         origin: format!("the systemd unit {}", path.display()),
         exec: argv,
         restart,
+        oneshot,
         working_dir,
         user,
         group,

@@ -113,7 +113,7 @@ fn boot(args: Args) -> anyhow::Result<()> {
         );
     }
 
-    let (mut sup, events_tx) = supervisor::Supervisor::new(args.log_dir);
+    let (mut sup, events_tx) = supervisor::Supervisor::new(args.log_dir, &socket_path);
     sup.load(configs);
 
     // As PID 1, apollod is responsible for reaping every child that ends
@@ -121,7 +121,7 @@ fn boot(args: Args) -> anyhow::Result<()> {
     // before start_all() spawns anything.
     reaper::spawn(events_tx.clone());
 
-    sup.start_all(&order);
+    sup.start_all(order);
 
     // The IPC server runs on its own thread; the supervisor's event loop
     // stays on the main thread and is the only thing that ever mutates
